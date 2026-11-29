@@ -28,10 +28,13 @@ from typing import Optional
 class Job:
     """一次生成任务的会话状态。挂在 st.session_state 上。"""
 
-    def __init__(self, user_need: str, product_id: str = "", scene_style: str = ""):
+    def __init__(self, user_need: str, product_id: str = "", scene_style: str = "",
+                 shot: str = "", lighting: str = ""):
         self.user_need = user_need
         self.product_id = product_id or "product_001"
         self.scene_style: str = scene_style
+        self.shot: str = shot               # 机位（如：正面 / 左前45° / 顶部俯拍）
+        self.lighting: str = lighting       # 灯光（如：三点布光 / 暖光 / 冷光）
         self.prd: str = ""                # 当前 PRD 草稿
         self.prd_version: int = 0
         self.prd_history: list = []       # 每轮草稿全文（v1, v2, ...），多轮修改可视化
@@ -130,6 +133,16 @@ def _extract_shot(user_need: str) -> str:
     return "正面 45°"
 
 
+def _effective_shot(job) -> str:
+    """机位优先级：用户显式填写 > 从需求文本提取 > 默认。"""
+    return getattr(job, "shot", "") or _extract_shot(getattr(job, "user_need", ""))
+
+
+def _effective_lighting(job) -> str:
+    """灯光优先级：用户显式填写 > 默认三点布光。"""
+    return getattr(job, "lighting", "") or "三点布光 + 环境光"
+
+
 class MockBackend(BackendClient):
 
     def generate_prd(self, job, product_image, reference_image=None):
@@ -142,8 +155,8 @@ class MockBackend(BackendClient):
             f"- 产品: {job.product_id}\n"
             f"- 需求描述: {job.user_need}\n"
             f"- 场景风格: {style}\n"
-            f"- 机位: {_extract_shot(job.user_need)}（单图 MVP 限制：单机位单视角）\n"
-            f"- 灯光: 三点布光 + 环境光\n"
+            f"- 机位: {_effective_shot(job)}（单图 MVP 限制：单机位单视角）\n"
+            f"- 灯光: {_effective_lighting(job)}\n"
             f"- 输出: 1 张 1024x1024 电商海报"
         )
         job.prd_history = [job.prd]
@@ -157,8 +170,8 @@ class MockBackend(BackendClient):
             f"- 产品: {job.product_id}\n"
             f"- 需求描述: {job.user_need}\n"
             f"- 场景风格: {job.scene_style or _guess_style(job.user_need)}\n"
-            f"- 机位: {_extract_shot(job.user_need)}（单图 MVP 限制：单机位单视角）\n"
-            f"- 灯光: 三点布光 + 环境光\n"
+            f"- 机位: {_effective_shot(job)}（单图 MVP 限制：单机位单视角）\n"
+            f"- 灯光: {_effective_lighting(job)}\n"
             f"- 输出: 1 张 1024x1024 电商海报\n"
             f"- 修订(v{job.prd_version}): {feedback}"
         )

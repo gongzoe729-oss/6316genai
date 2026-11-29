@@ -41,6 +41,10 @@ job: "Job | None" = st.session_state.job
 if job is not None:
     if not hasattr(job, "scene_style"):
         job.scene_style = ""
+    if not hasattr(job, "shot"):
+        job.shot = ""
+    if not hasattr(job, "lighting"):
+        job.lighting = ""
     if not hasattr(job, "needs_confirmation"):
         job.needs_confirmation = []
     if not hasattr(job, "prd_history") or not job.prd_history:
@@ -95,6 +99,16 @@ if job is None or job.stage == "input":
             value=job.scene_style if _returning else "",
             placeholder="例：奢华大理石底座暖光 / 绿植阳光 / clean studio",
         )
+        shot = st.text_input(
+            "机位（选填）",
+            value=job.shot if _returning and hasattr(job, "shot") else "",
+            placeholder="例：正面 / 左前 45° / 顶部俯拍（单图 MVP：一次仅支持一个视角）",
+        )
+        lighting = st.text_input(
+            "灯光（选填）",
+            value=job.lighting if _returning and hasattr(job, "lighting") else "",
+            placeholder="例：三点布光 / 暖色阳光 / 冷色影棚光",
+        )
         user_need = st.text_area(
             "创作需求（必填，自然语言）",
             value=job.user_need if _returning else "",
@@ -116,6 +130,8 @@ if job is None or job.stage == "input":
             job.user_need = user_need.strip()
             job.product_id = product_id.strip() or "product_001"
             job.scene_style = scene_style.strip()
+            job.shot = shot.strip()
+            job.lighting = lighting.strip()
             job._product_image = effective_image
             job._reference_image = reference_picture or getattr(job, "_reference_image", None)
             BACKEND.generate_prd(job, effective_image, job._reference_image)
