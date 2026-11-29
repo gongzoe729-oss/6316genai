@@ -34,6 +34,20 @@ if "job" not in st.session_state:
 
 job: "Job | None" = st.session_state.job
 
+# ---- 旧版本兼容防护 ----
+# 场景1：只更新了 app.py、api_client.py 还是旧版（Job 类缺新字段）
+# 场景2：浏览器里残留旧会话的 Job 对象
+# 两种情况都动态补齐字段，避免 AttributeError 崩页
+if job is not None:
+    if not hasattr(job, "scene_style"):
+        job.scene_style = ""
+    if not hasattr(job, "needs_confirmation"):
+        job.needs_confirmation = []
+    if not hasattr(job, "prd_history") or not job.prd_history:
+        job.prd_history = [job.prd] if getattr(job, "prd", "") else []
+    if not hasattr(job, "prd_version") or job.prd_version < 1:
+        job.prd_version = len(job.prd_history) or 1
+
 
 def _load_image_bytes(url: str):
     """本地路径或 http URL 统一读成 bytes，供 st.download_button 使用。"""
