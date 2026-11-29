@@ -28,11 +28,15 @@ from typing import Optional
 class Job:
     """一次生成任务的会话状态。挂在 st.session_state 上。"""
 
-    def __init__(self, user_need: str, product_id: str = ""):
+    def __init__(self, user_need: str, product_id: str = "", scene_style: str = ""):
         self.user_need = user_need
         self.product_id = product_id or "product_001"
+        self.scene_style: str = scene_style
         self.prd: str = ""                # 当前 PRD 草稿
         self.prd_version: int = 0
+        self.prd_history: list = []       # 每轮草稿全文（v1, v2, ...），多轮修改可视化
+        # 「交付需求识别」节点输出的待确认项（中文短句），前端逐条勾选
+        self.needs_confirmation: list = []
         self.stage: str = "input"         # input / prd_review / running / done
         self.status: str = "pending"      # pending / success / failed / unconfirmed
         self.message: str = ""
@@ -99,31 +103,74 @@ def _guess_style(user_need: str) -> str:
     return "clean_studio"
 
 
+_SHOT_KEYWORDS = ("正面", "侧面", "左前", "右前", "俯拍", "顶部", "背面", "45")
+
+
+def _extract_needs_confirmation(user_need: str) -> list:
+    """模拟工作流「交付需求识别」节点的 needs_confirmation 输出。
+
+    真实节点提示词规则：
+    - 视频需求 -> "当前仅支持图片，不支持视频"
+    - 多个视角 -> 只保留第一个，提示确认保留哪个
+    """
+    items = []
+    text = user_need or ""
+    if "视频" in text or "video" in text.lower() or "mp4" in text.lower():
+        items.append("当前仅支持图片，不支持视频")
+    shots = [kw for kw in _SHOT_KEYWORDS if kw in text]
+    if len(shots) > 1:
+        items.append(f"当前一次仅支持一个视角，已保留「{shots[0]}」，请确认或修改")
+    return items
+
+
+def _extract_shot(user_need: str) -> str:
+    for kw in _SHOT_KEYWORDS:
+        if kw in (user_need or ""):
+            return kw
+    return "正面 45°"
+
+
 class MockBackend(BackendClient):
 
     def generate_prd(self, job, product_image, reference_image=None):
         job.prd_version += 1
-        style = _guess_style(job.user_need)
+        # 场景风格：优先用用户显式填写，否则从需求文本推断
+        style = job.scene_style or _guess_style(job.user_need)
+        job.needs_confirmation = _extract_needs_confirmation(job.user_need)
         job.prd = (
             f"【PRD v{job.prd_version}】\n"
             f"- 产品: {job.product_id}\n"
             f"- 需求描述: {job.user_need}\n"
             f"- 场景风格: {style}\n"
-            f"- 机位: 单机位正面 45° 俯拍（单图 MVP 限制）\n"
+            f"- 机位: {_extract_shot(job.user_need)}（单图 MVP 限制：单机位单视角）\n"
             f"- 灯光: 三点布光 + 环境光\n"
             f"- 输出: 1 张 1024x1024 电商海报"
         )
+        job.prd_history = [job.prd]
         job.stage = "prd_review"
         return job.prd
 
     def revise_prd(self, job, feedback):
         job.prd_version += 1
-        job.prd += f"\n- 修订({job.prd_version}): {feedback}"
+        job.prd = (
+            f"【PRD v{job.prd_version}】\n"
+            f"- 产品: {job.product_id}\n"
+            f"- 需求描述: {job.user_need}\n"
+            f"- 场景风格: {job.scene_style or _guess_style(job.user_need)}\n"
+            f"- 机位: {_extract_shot(job.user_need)}（单图 MVP 限制：单机位单视角）\n"
+            f"- 灯光: 三点布光 + 环境光\n"
+            f"- 输出: 1 张 1024x1024 电商海报\n"
+            f"- 修订(v{job.prd_version}): {feedback}"
+        )
+        job.prd_history.append(job.prd)
+        job.needs_confirmation = _extract_needs_confirmation(
+            job.user_need + " " + feedback)
         return job.prd
 
     def confirm_prd(self, job):
         job.stage = "running"
         job.status = "running"
+        job.needs_confirmation = []
         job.confirmed_prd = job.prd
         job.message = "已确认 PRD，提交渲染任务"
 
@@ -136,14 +183,14 @@ class MockBackend(BackendClient):
             job.message = "渲染完成（Mock）"
 
     def get_result(self, job):
-        style = _guess_style(job.user_need)
+        style = _guess_style(job.scene_style + " " + job.user_need)
         image_path = IMAGE_DB.get(job.product_id, {}).get(style, "assets/p1_clean.png")
         job.render_url = image_path
         job.model_url = "mock://asset/" + job.product_id + ".glb"
         job.tripo_task_id = "MOCK-TASK-0001"
         job.outputs = [
             {"type": "image", "url": image_path,
-             "caption": f"AI Blender 渲染结果 ({style})"}
+             "caption": f"AI Blender 渲染结果 ({job.scene_style or style})"}
         ]
         return job
 
@@ -163,6 +210,22 @@ class DifyWorkflowClient(BackendClient):
         app A = PRD 生成+循环确认（直接用 Dify 自带对话界面，或纯 API 出 PRD）
         app B = 提交 Tripo + Blender 渲染（纯 workflow，一次跑完）
       前端先调 A 拿 confirmed_prd，再调 B。下方 TODO 已按此留好结构。
+
+    前端多轮修改交互与工作流节点的映射：
+    ─ app.py 交互            ─ Dify 节点
+      输入表单提交        ->  start 节点 4 变量（product_id / user_need /
+                             reference_picture / my_picture）
+      generate_prd()      ->  "初版prd建议生成"(LLM) + "交付需求识别"(LLM)
+                             返回：PRD 文本 + 交付需求 JSON：
+                             { output_type: "image",
+                               image_request: {count:1, shot, aspect_ratio},
+                               needs_confirmation: ["...", "..."] }
+                             -> job.prd / job.needs_confirmation
+      ✏️ 继续修改（每轮） ->  "PRD修改确认循环" loop 节点的一次迭代：
+                             "循环审核PRD"(human-input) 读用户反馈 ->
+                             "循环修订PRD"(LLM) 出 v+1 -> "更新当前PRD"(assigner)
+                             -> "PRD审核结果判断"(if-else) 决定继续循环或退出
+      ✅ 确认方案          ->  "确认PRD" 分支 -> 提交 Tripo
     """
 
     def __init__(self, base_url: str, api_key: str, timeout: int = 60):
@@ -201,12 +264,19 @@ class DifyWorkflowClient(BackendClient):
 
     # ---- 五个动作 ----------------------------------------------------
     def generate_prd(self, job, product_image, reference_image=None):
-        # TODO(联调): 调 PRD 生成 app（见类注释的拆分方案），
-        # 返回值写入 job.prd。文件经 _upload_file 上传后以 id 传入 inputs。
+        # TODO(联调): 调 PRD 生成 app（见类注释的拆分方案）。
+        # 1. 图片经 _upload_file 上传后以 upload_file_id 传入 inputs：
+        #    product_id / user_need / my_picture(必填) / reference_picture(选填)
+        #    另把 job.scene_style 拼进 user_need 或加为 start 变量。
+        # 2. 解析"交付需求识别"节点的 JSON：
+        #    job.needs_confirmation = result["needs_confirmation"]
+        #    PRD 文本 -> job.prd；job.prd_history = [job.prd]
         raise NotImplementedError("等待后端 API 就绪")
 
     def revise_prd(self, job, feedback):
-        # TODO(联调): 把 feedback + 当前 PRD 发回修订
+        # TODO(联调): 对应"PRD修改确认循环"的一轮迭代（human-input 反馈
+        # -> 循环修订PRD -> 更新当前PRD）。新草稿追加进 job.prd_history；
+        # 若本轮又触发"交付需求识别"，同步刷新 job.needs_confirmation。
         raise NotImplementedError("等待后端 API 就绪")
 
     def confirm_prd(self, job):
