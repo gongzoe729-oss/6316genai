@@ -1,26 +1,37 @@
 # -*- coding: utf-8 -*-
 """
-AI E-commerce Creative Studio —— 前端 v2.1
+AI E-commerce Creative Studio —— 前端 v3.0
 
-本版新增（体验反馈）：
-1. 每一步都有「返回上一步」：PRD确认->输入（保留已填内容）/ 运行中->放弃回输入 / 结果->PRD确认
-2. 输入区增加「场景风格」自由文本框，PRD 直接采用，不再凭空推断
-3. PRD 多轮修改交互：
-   - needs_confirmation（交付需求识别节点输出的确认项）逐条勾选后才能确认
-   - 修改意见 -> 生成 v+1 草稿，附修订历史
-4. 结果页：下载图片按钮 + 返回首页按钮
+v3.0（云端闭环准备）：
+- 运行中自动轮询（st.fragment run_every=5s），无需手动刷新
+- 任务恢复：job_id 写入 URL（?job_id=xxx），刷新/切屏/分享链接自动找回任务；
+  首页也有手动输入 job_id 的恢复入口
+- 结果页可刷新短期签名模型下载链接（download-link 接口）
+- 任务恢复/轮询/链接刷新均按 Tripo 适配服务 openapi.json 实现
+  （GET /v1/tripo/jobs/{job_id}、POST /v1/tripo/assets/{asset_id}/download-link）
+
+v2.x 已有：
+- 四阶段会话流：输入 -> PRD确认循环(多轮修订+needs_confirmation勾选) -> 运行 -> 结果
+- 每步可返回上一步（保留预填）；机位/灯光/场景风格显式输入
+- 结果页下载图片 + 返回首页；缓存图缺失占位不崩页；旧会话兼容防护
 """
 import os
 
 import streamlit as st
 
-from api_client import Job, MockBackend, DifyWorkflowClient  # noqa: F401
+from api_client import (
+    Job, MockBackend, DifyWorkflowClient, TripoServiceClient,  # noqa: F401
+)
 
 # ===================== 后端切换：联调后改这一行 =====================
 BACKEND = MockBackend()
 # BACKEND = DifyWorkflowClient(
 #     base_url=st.secrets["DIFY_BASE_URL"],
 #     api_key=st.secrets["DIFY_API_KEY"],
+#     tripo_service=TripoServiceClient(   # 任务恢复/轮询/刷新链接走适配服务
+#         base_url=st.secrets["TRIPO_SERVICE_BASE_URL"],
+#         token=st.secrets["TRIPO_SERVICE_TOKEN"],
+#     ),
 # )
 # ====================================================================
 
@@ -31,6 +42,16 @@ st.caption("产品图 ➜ PRD 确认 ➜ 图生 3D（Tripo）➜ Blender 渲染 
 # ---------- 会话状态 ----------
 if "job" not in st.session_state:
     st.session_state.job = None
+
+# ---------- 任务恢复：URL 带 ?job_id=xxx 时自动找回 ----------
+# 手机切屏/刷新/把链接发给别人，都能恢复到任务当前状态
+if st.session_state.job is None and st.query_params.get("job_id"):
+    _jid = st.query_params["job_id"]
+    try:
+        st.session_state.job = BACKEND.resume_job(_jid)
+    except Exception as e:
+        st.warning(f"任务恢复失败（{e}），可重新发起任务。")
+        st.query_params.clear()
 
 job: "Job | None" = st.session_state.job
 
@@ -51,6 +72,17 @@ if job is not None:
         job.prd_history = [job.prd] if getattr(job, "prd", "") else []
     if not hasattr(job, "prd_version") or job.prd_version < 1:
         job.prd_version = len(job.prd_history) or 1
+    for _f in ("job_id", "asset_id", "tripo_task_id", "model_url"):
+        if not hasattr(job, _f):
+            setattr(job, _f, "")
+    if not hasattr(job, "progress"):
+        job.progress = 0.0
+
+
+def _reset_to_home():
+    """清空会话和 URL 参数，回到首页。"""
+    st.session_state.job = None
+    st.query_params.clear()
 
 
 def _load_image_bytes(url: str):
@@ -137,6 +169,20 @@ if job is None or job.stage == "input":
             BACKEND.generate_prd(job, effective_image, job._reference_image)
             st.rerun()
 
+    # ---- 找回历史任务（会话丢失后用 job_id 恢复）----
+    with st.expander("🔎 找回之前的任务（有任务编号 job_id 时点这里）"):
+        _recover_id = st.text_input("任务编号 job_id", key="recover_job_id")
+        if st.button("查询任务状态"):
+            if not _recover_id.strip():
+                st.error("请输入任务编号。")
+            else:
+                try:
+                    st.session_state.job = BACKEND.resume_job(_recover_id.strip())
+                    st.query_params["job_id"] = _recover_id.strip()
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"未找到任务或查询失败：{e}")
+
 # ===================== 阶段 2：PRD 确认循环 =====================
 elif job.stage == "prd_review":
     st.subheader("② PRD 确认")
@@ -194,21 +240,38 @@ elif job.stage == "prd_review":
 elif job.stage == "running":
     st.subheader("③ 任务进行中")
     if st.button("⬅️ 放弃本次任务，返回输入"):
-        st.session_state.job = None
+        _reset_to_home()
         st.rerun()
-    steps = ["PRD 已确认", "提交 Tripo 图生 3D", "查询模型（最多 30 次）", "Blender 渲染"]
-    st.write(job.message or "任务已提交，等待后端返回…")
-    with st.status("生成中…（Tripo 建模 + Blender 渲染需要几分钟）") as status_box:
+    if job.job_id:
+        # 把 job_id 写进 URL：刷新/切屏/分享链接都能恢复任务
+        if st.query_params.get("job_id") != job.job_id:
+            st.query_params["job_id"] = job.job_id
+        st.caption(f"任务编号：`{job.job_id}`（刷新页面或保存链接可随时恢复进度）")
+
+    @st.fragment(run_every=5)  # 每 5 秒自动轮询，无需手动刷新
+    def _running_panel(job):
+        steps = ["PRD 已确认", "提交 Tripo 图生 3D", "查询模型（最多 30 次）", "Blender 渲染"]
+        st.write(job.message or "任务已提交，等待后端返回…")
+        st.progress(min(1.0, (job.progress or 0.0) / 100.0))
         for s in steps:
             st.write(f"▸ {s}")
-        BACKEND.poll_status(job)
+        try:
+            BACKEND.poll_status(job)
+        except NotImplementedError:
+            st.info("等待后端 API 就绪（当前为 Mock 模式）。")
+            return
+        except Exception as e:
+            st.warning(f"状态查询暂时失败：{e}（5 秒后自动重试）")
+            return
         if job.stage == "done":
-            status_box.update(label="任务完成", state="complete")
-    if job.stage == "done":
-        BACKEND.get_result(job)
-        st.rerun()
-    else:
-        st.page_link("app.py", label="刷新页面查看进度", icon="🔄")
+            try:
+                BACKEND.get_result(job)
+            except NotImplementedError:
+                pass
+            st.rerun(scope="app")  # 任务完成，整页进入结果阶段
+
+    _running_panel(job)
+    st.caption("⏳ Tripo 建模 + Blender 渲染需要几分钟，页面每 5 秒自动更新。")
 
 # ===================== 阶段 4：结果 =====================
 elif job.stage == "done":
@@ -251,10 +314,22 @@ elif job.stage == "done":
             st.markdown(job.confirmed_prd or job.prd)
         with st.expander("ℹ️ 任务信息（联调对账用）"):
             st.json({
+                "job_id": job.job_id,
+                "asset_id": job.asset_id,
                 "tripo_task_id": job.tripo_task_id,
                 "model_url": job.model_url,
                 "render_status": job.render_status,
             })
+        # 签名链接过期时刷新（Tripo model_url 短期有效）
+        if job.asset_id and job.model_url:
+            if st.button("🔄 刷新模型下载链接（链接过期时点这里）"):
+                try:
+                    BACKEND.refresh_download_link(job)
+                    st.success("已刷新下载链接。")
+                except NotImplementedError:
+                    st.info("当前后端暂不支持刷新（Mock 模式链接不过期）。")
+                except Exception as e:
+                    st.error(f"刷新失败：{e}")
     else:
         # 失败分支：Tripo未成功 / GLB下载失败 / PRD不符限制 / PRD未确认
         st.error(f"生成未完成：{job.error_message or job.render_status or job.status}")
@@ -267,7 +342,7 @@ elif job.stage == "done":
             st.rerun()
     with col2:
         if st.button("🏠 返回首页"):
-            st.session_state.job = None
+            _reset_to_home()
             st.rerun()
 
 st.sidebar.header("系统状态")

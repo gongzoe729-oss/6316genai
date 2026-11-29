@@ -44,6 +44,10 @@ class Job:
         self.status: str = "pending"      # pending / success / failed / unconfirmed
         self.message: str = ""
         self.error_message: str = ""
+        # 任务标识（Tripo 服务 openapi.json 的 JobResponse 同名字段）
+        self.job_id: str = ""             # 本地业务任务编号（用于持续查询/任务恢复）
+        self.asset_id: str = ""           # 归档资产编号（版本/批准/复用/刷新下载链接）
+        self.progress: float = 0.0        # 0~100，来自 JobResponse.progress
         # 结果字段（与 Dify 端点输出变量同名，方便联调对账）
         self.confirmed_prd: str = ""
         self.model_url: str = ""
@@ -72,6 +76,22 @@ class BackendClient:
 
     def get_result(self, job: Job) -> Job:
         """任务完成后取结果，填充 job 的结果字段。"""
+        raise NotImplementedError
+
+    def resume_job(self, job_id: str) -> Job:
+        """任务恢复：手机切屏/刷新丢会话后，用 job_id 找回任务状态。
+
+        映射 Tripo 服务 GET /v1/tripo/jobs/{job_id}（JobResponse）。
+        返回的 Job 按 status 落到对应 stage：
+          success            -> stage=done（随后调 get_result 取结果）
+          queued/running     -> stage=running（继续轮询）
+          failed/timeout     -> stage=done, status=failed（展示 error_message）
+        """
+        raise NotImplementedError
+
+    def refresh_download_link(self, job: Job) -> str:
+        """model_url 是短期签名链接，过期后刷新。
+        映射 Tripo 服务 POST /v1/tripo/assets/{asset_id}/download-link。"""
         raise NotImplementedError
 
 
@@ -185,15 +205,39 @@ class MockBackend(BackendClient):
         job.status = "running"
         job.needs_confirmation = []
         job.confirmed_prd = job.prd
+        job.job_id = job.job_id or "MOCK-JOB-0001"
+        job.progress = 0.0
         job.message = "已确认 PRD，提交渲染任务"
 
     def poll_status(self, job):
-        # Mock 无真实轮询，直接置完成；真实后端在此调查询接口
+        # Mock 渐进式推进，演示自动轮询；真实后端在此查
+        # GET /v1/tripo/jobs/{job_id} 更新 progress/status
         if job.stage == "running":
-            job.status = "success"
-            job.render_status = "success"
-            job.stage = "done"
-            job.message = "渲染完成（Mock）"
+            job.progress = min(100.0, job.progress + 25.0)
+            job.message = f"生成中… {job.progress:.0f}%"
+            if job.progress >= 100.0:
+                job.status = "success"
+                job.render_status = "success"
+                job.stage = "done"
+                job.message = "渲染完成（Mock）"
+
+    def resume_job(self, job_id):
+        # Mock：任何 job_id 都恢复为一个已完成的任务
+        job = Job(user_need="(恢复的历史任务)", product_id="product_001")
+        job.job_id = job_id
+        job.tripo_task_id = "MOCK-TASK-RECOVERED"
+        job.progress = 100.0
+        job.status = "success"
+        job.render_status = "success"
+        job.stage = "done"
+        job.prd = job.confirmed_prd = "【恢复的 PRD】（Mock）"
+        job.prd_history = [job.prd]
+        self.get_result(job)
+        return job
+
+    def refresh_download_link(self, job):
+        # Mock：链接不过期，原样返回
+        return job.model_url
 
     def get_result(self, job):
         style = _guess_style(job.scene_style + " " + job.user_need)
@@ -205,6 +249,78 @@ class MockBackend(BackendClient):
             {"type": "image", "url": image_path,
              "caption": f"AI Blender 渲染结果 ({job.scene_style or style})"}
         ]
+        return job
+
+
+# ----------------------------------------------------------------------
+# Tripo 适配服务直连客户端（task recovery / 轮询 / 刷新签名链接）
+# ----------------------------------------------------------------------
+class TripoServiceClient:
+    """对接 tripo-group-handoff 的适配服务（openapi.json）。
+
+    部署完成后即可独立用于「任务恢复」和「进度查询」，
+    不依赖 Dify PRD 循环架构的结论。
+
+    base_url 例：https://<服务域名或IP:端口>
+    token    ：团队访问令牌（HTTPBearer），从服务器负责人处私下获取。
+    """
+
+    def __init__(self, base_url: str, token: str, timeout: int = 30):
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.timeout = timeout
+
+    def _headers(self):
+        return {"Authorization": f"Bearer {self.token}"}
+
+    def health(self) -> bool:
+        import requests
+        try:
+            r = requests.get(f"{self.base_url}/healthz", timeout=self.timeout)
+            return r.status_code == 200
+        except Exception:
+            return False
+
+    def get_job(self, job_id: str) -> dict:
+        """GET /v1/tripo/jobs/{job_id} -> JobResponse
+        {job_id, status: queued|running|success|failed|timeout,
+         model_url, task_id, error_message, asset_id, progress}
+        """
+        import requests
+        r = requests.get(f"{self.base_url}/v1/tripo/jobs/{job_id}",
+                         headers=self._headers(), timeout=self.timeout)
+        r.raise_for_status()
+        return r.json()
+
+    def download_link(self, asset_id: str) -> dict:
+        """POST /v1/tripo/assets/{asset_id}/download-link -> 新签名 URL"""
+        import requests
+        r = requests.post(
+            f"{self.base_url}/v1/tripo/assets/{asset_id}/download-link",
+            headers=self._headers(), timeout=self.timeout)
+        r.raise_for_status()
+        return r.json()
+
+    def to_job(self, data: dict, template: "Job | None" = None) -> "Job":
+        """JobResponse -> 前端 Job 状态机。"""
+        job = template or Job(user_need="(恢复的任务)")
+        job.job_id = data.get("job_id", "")
+        job.tripo_task_id = data.get("task_id", "")
+        job.model_url = data.get("model_url", "")
+        job.asset_id = data.get("asset_id", "")
+        job.error_message = data.get("error_message", "")
+        job.progress = float(data.get("progress") or 0.0)
+        status = data.get("status", "")
+        if status == "success":
+            job.status = "success"
+            job.stage = "done"
+        elif status in ("queued", "running"):
+            job.status = "running"
+            job.stage = "running"
+            job.message = f"任务 {status}，进度 {job.progress:.0f}%"
+        else:  # failed / timeout
+            job.status = "failed"
+            job.stage = "done"
         return job
 
 
@@ -241,10 +357,13 @@ class DifyWorkflowClient(BackendClient):
       ✅ 确认方案          ->  "确认PRD" 分支 -> 提交 Tripo
     """
 
-    def __init__(self, base_url: str, api_key: str, timeout: int = 60):
+    def __init__(self, base_url: str, api_key: str, timeout: int = 60,
+                 tripo_service: "TripoServiceClient | None" = None):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        # 可选：配了 TripoServiceClient 后，轮询/恢复/刷新链接直接走适配服务
+        self.tripo = tripo_service
 
     # ---- 底层请求 ----------------------------------------------------
     def _run_workflow(self, inputs: dict, blocking: bool = True) -> dict:
@@ -296,11 +415,31 @@ class DifyWorkflowClient(BackendClient):
         job.stage = "running"
 
     def poll_status(self, job):
-        # TODO(联调): 读取 workflow 运行状态（run id / event 流）
+        # TODO(联调): 优先用 job_id 查 Tripo 适配服务（self.tripo.get_job），
+        # 同步 progress/status；Dify 停止轮询(30x8s)后服务端任务仍在跑，
+        # 必须按 job_id 继续查而不是重新提交。
+        if self.tripo and job.job_id:
+            data = self.tripo.get_job(job.job_id)
+            self.tripo.to_job(data, template=job)
+            return
         raise NotImplementedError("等待后端 API 就绪")
 
     def get_result(self, job):
         # 最终输出变量名（与 ifpkg "最终作品输出（单图）"端点一致）：
         # confirmed_prd / model_url / tripo_task_id /
         # render_status / render_url / error_message
+        # outputs 列表按 render_url 填充；model_url 是签名链接（短期有效）。
         raise NotImplementedError("等待后端 API 就绪")
+
+    def resume_job(self, job_id):
+        if self.tripo:
+            return self.tripo.to_job(self.tripo.get_job(job_id))
+        raise NotImplementedError("需要配置 TripoServiceClient")
+
+    def refresh_download_link(self, job):
+        if self.tripo and job.asset_id:
+            data = self.tripo.download_link(job.asset_id)
+            # DownloadResponse 的具体字段名以服务端为准（url/model_url）
+            job.model_url = data.get("model_url") or data.get("url") or job.model_url
+            return job.model_url
+        raise NotImplementedError("需要配置 TripoServiceClient")
