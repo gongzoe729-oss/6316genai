@@ -19,9 +19,14 @@ import os
 
 import streamlit as st
 
-from api_client import (
-    Job, MockBackend, DifyWorkflowClient, TripoServiceClient,  # noqa: F401
-)
+# 防御式 import：api_client.py 版本滞后时降级运行，不整页崩溃
+import api_client as _ac
+
+Job = _ac.Job
+MockBackend = _ac.MockBackend
+DifyWorkflowClient = getattr(_ac, "DifyWorkflowClient", None)
+TripoServiceClient = getattr(_ac, "TripoServiceClient", None)
+_API_CLIENT_OUTDATED = TripoServiceClient is None  # 旧版 api_client 缺少 v3.0 类
 
 # ===================== 后端切换：联调后改这一行 =====================
 BACKEND = MockBackend()
@@ -37,6 +42,11 @@ BACKEND = MockBackend()
 
 st.set_page_config(page_title="AI E-commerce Creative Studio", page_icon="🎨", layout="wide")
 st.title("AI E-commerce Creative Studio 🎨")
+if _API_CLIENT_OUTDATED:
+    st.warning(
+        "检测到 api_client.py 为旧版本：任务恢复/链接刷新功能已自动降级。"
+        "请将最新 api_client.py 与 app.py 一起提交部署。"
+    )
 st.caption("产品图 ➜ PRD 确认 ➜ 图生 3D（Tripo）➜ Blender 渲染 ➜ 电商海报")
 
 # ---------- 会话状态 ----------
