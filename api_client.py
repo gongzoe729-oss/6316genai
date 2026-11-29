@@ -1,0 +1,223 @@
+# -*- coding: utf-8 -*-
+"""
+API 适配层 —— AI E-commerce Creative Studio 前端
+
+三个角色：
+1. BackendClient   : 接口约定。app.py 只依赖这套方法，不关心后端是谁。
+2. MockBackend     : 无 API 演示模式（中期 Demo 用，走本地缓存图）。
+3. DifyWorkflowClient : 真实后端（Dify workflow API）。联调完成后填 TODO 即可切换。
+
+切换方式（app.py 顶部）：
+    BACKEND = MockBackend()            # 现在
+    BACKEND = DifyWorkflowClient(...)  # 联调后
+
+约定与 Dify 工作流 test1.ifpkg 的节点一一对应：
+- generate_prd / revise_prd   -> "初版prd建议生成" + "PRD修改确认循环"(human-input 循环节点)
+- confirm_prd                 -> "确认PRD" 分支，之后进入
+- "提交 Tripo 图生 3D" -> "查询 Tripo(最多30次)" -> "Blender MCP 渲染"
+- get_result                  -> "最终作品输出（单图）" 端点的 6 个输出变量：
+    confirmed_prd / model_url / tripo_task_id /
+    render_status / render_url / error_message
+- 各失败分支（Tripo未成功 / GLB下载失败 / PRD不符合限制 / PRD未确认）
+  统一映射为 status != "success" + error_message。
+"""
+import time
+from typing import Optional
+
+
+class Job:
+    """一次生成任务的会话状态。挂在 st.session_state 上。"""
+
+    def __init__(self, user_need: str, product_id: str = ""):
+        self.user_need = user_need
+        self.product_id = product_id or "product_001"
+        self.prd: str = ""                # 当前 PRD 草稿
+        self.prd_version: int = 0
+        self.stage: str = "input"         # input / prd_review / running / done
+        self.status: str = "pending"      # pending / success / failed / unconfirmed
+        self.message: str = ""
+        self.error_message: str = ""
+        # 结果字段（与 Dify 端点输出变量同名，方便联调对账）
+        self.confirmed_prd: str = ""
+        self.model_url: str = ""
+        self.tripo_task_id: str = ""
+        self.render_status: str = ""
+        self.render_url: str = ""
+        # 后期功能预留：多图/视频输出用列表而非单值
+        self.outputs: list = []           # [{type: image|video, url, caption}]
+
+
+class BackendClient:
+    """接口约定：后端必须实现的五个动作。"""
+
+    def generate_prd(self, job: Job, product_image, reference_image=None) -> str:
+        raise NotImplementedError
+
+    def revise_prd(self, job: Job, feedback: str) -> str:
+        raise NotImplementedError
+
+    def confirm_prd(self, job: Job) -> None:
+        raise NotImplementedError
+
+    def poll_status(self, job: Job) -> None:
+        """轮询一次任务进度，更新 job.stage / job.status / job.message。"""
+        raise NotImplementedError
+
+    def get_result(self, job: Job) -> Job:
+        """任务完成后取结果，填充 job 的结果字段。"""
+        raise NotImplementedError
+
+
+# ----------------------------------------------------------------------
+# Mock 后端：当前演示模式（不依赖任何 API）
+# ----------------------------------------------------------------------
+IMAGE_DB = {
+    "product_001": {
+        "clean_studio": "assets/p1_clean.png",
+        "luxury": "assets/p1_luxury.png",
+        "botanical": "assets/p1_botanical.png",
+    },
+    "product_002": {
+        "clean_studio": "assets/p2_clean.png",
+        "luxury": "assets/p2_luxury.png",
+        "botanical": "assets/p2_botanical.png",
+    },
+    "product_003": {
+        "clean_studio": "assets/p3_clean.png",
+        "luxury": "assets/p3_luxury.png",
+        "botanical": "assets/p3_botanical.png",
+    },
+}
+
+
+def _guess_style(user_need: str) -> str:
+    text = (user_need or "").lower()
+    if "luxury" in text or "奢华" in text or "高级" in text:
+        return "luxury"
+    if "botanical" in text or "植物" in text or "绿植" in text:
+        return "botanical"
+    return "clean_studio"
+
+
+class MockBackend(BackendClient):
+
+    def generate_prd(self, job, product_image, reference_image=None):
+        job.prd_version += 1
+        style = _guess_style(job.user_need)
+        job.prd = (
+            f"【PRD v{job.prd_version}】\n"
+            f"- 产品: {job.product_id}\n"
+            f"- 需求描述: {job.user_need}\n"
+            f"- 场景风格: {style}\n"
+            f"- 机位: 单机位正面 45° 俯拍（单图 MVP 限制）\n"
+            f"- 灯光: 三点布光 + 环境光\n"
+            f"- 输出: 1 张 1024x1024 电商海报"
+        )
+        job.stage = "prd_review"
+        return job.prd
+
+    def revise_prd(self, job, feedback):
+        job.prd_version += 1
+        job.prd += f"\n- 修订({job.prd_version}): {feedback}"
+        return job.prd
+
+    def confirm_prd(self, job):
+        job.stage = "running"
+        job.status = "running"
+        job.confirmed_prd = job.prd
+        job.message = "已确认 PRD，提交渲染任务"
+
+    def poll_status(self, job):
+        # Mock 无真实轮询，直接置完成；真实后端在此调查询接口
+        if job.stage == "running":
+            job.status = "success"
+            job.render_status = "success"
+            job.stage = "done"
+            job.message = "渲染完成（Mock）"
+
+    def get_result(self, job):
+        style = _guess_style(job.user_need)
+        image_path = IMAGE_DB.get(job.product_id, {}).get(style, "assets/p1_clean.png")
+        job.render_url = image_path
+        job.model_url = "mock://asset/" + job.product_id + ".glb"
+        job.tripo_task_id = "MOCK-TASK-0001"
+        job.outputs = [
+            {"type": "image", "url": image_path,
+             "caption": f"AI Blender 渲染结果 ({style})"}
+        ]
+        return job
+
+
+# ----------------------------------------------------------------------
+# 真实后端：Dify workflow API（联调后启用）
+# ----------------------------------------------------------------------
+class DifyWorkflowClient(BackendClient):
+    """
+    对接 Dify workflow (app.mode == "workflow")。
+
+    ⚠️ 联调前必须和后端(Sun Yuchen / 曾碧君)对齐的一个架构问题：
+    PRD 确认循环在 Dify 里是 human-input 节点("循环审核PRD")。
+    需要确认 Dify 的 API 是否支持「中断 -> 外部提交用户输入 -> 恢复运行」。
+    - 支持: 本类按 interrupt/continue 语义实现即可；
+    - 不支持: 建议把工作流拆成两个 Dify app：
+        app A = PRD 生成+循环确认（直接用 Dify 自带对话界面，或纯 API 出 PRD）
+        app B = 提交 Tripo + Blender 渲染（纯 workflow，一次跑完）
+      前端先调 A 拿 confirmed_prd，再调 B。下方 TODO 已按此留好结构。
+    """
+
+    def __init__(self, base_url: str, api_key: str, timeout: int = 60):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.timeout = timeout
+
+    # ---- 底层请求 ----------------------------------------------------
+    def _run_workflow(self, inputs: dict, blocking: bool = True) -> dict:
+        """POST {base_url}/v1/workflows/run
+        inputs 键名必须与 Dify start 节点变量一致：
+        product_id / user_need / reference_picture / my_picture
+        图片先走 POST /v1/files/upload 拿 upload_file_id 再传入。
+        """
+        import requests
+        url = f"{self.base_url}/v1/workflows/run"
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        payload = {
+            "inputs": inputs,
+            "response_mode": "blocking" if blocking else "streaming",
+        }
+        resp = requests.post(url, json=payload, headers=headers, timeout=self.timeout)
+        resp.raise_for_status()
+        return resp.json()
+
+    def _upload_file(self, file_bytes: bytes, filename: str, user: str = "front-end") -> str:
+        """POST /v1/files/upload -> upload_file_id"""
+        import requests
+        url = f"{self.base_url}/v1/files/upload"
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        files = {"file": (filename, file_bytes)}
+        data = {"user": user}
+        resp = requests.post(url, files=files, data=data, headers=headers, timeout=self.timeout)
+        resp.raise_for_status()
+        return resp.json()["id"]
+
+    # ---- 五个动作 ----------------------------------------------------
+    def generate_prd(self, job, product_image, reference_image=None):
+        # TODO(联调): 调 PRD 生成 app（见类注释的拆分方案），
+        # 返回值写入 job.prd。文件经 _upload_file 上传后以 id 传入 inputs。
+        raise NotImplementedError("等待后端 API 就绪")
+
+    def revise_prd(self, job, feedback):
+        # TODO(联调): 把 feedback + 当前 PRD 发回修订
+        raise NotImplementedError("等待后端 API 就绪")
+
+    def confirm_prd(self, job):
+        job.stage = "running"
+
+    def poll_status(self, job):
+        # TODO(联调): 读取 workflow 运行状态（run id / event 流）
+        raise NotImplementedError("等待后端 API 就绪")
+
+    def get_result(self, job):
+        # 最终输出变量名（与 ifpkg "最终作品输出（单图）"端点一致）：
+        # confirmed_prd / model_url / tripo_task_id /
+        # render_status / render_url / error_message
+        raise NotImplementedError("等待后端 API 就绪")
