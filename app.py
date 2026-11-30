@@ -14,6 +14,31 @@ import streamlit as st
 BASE_DIR = Path(__file__).resolve().parent
 ASSETS = BASE_DIR / "assets"
 
+# 兼容多种仓库结构：assets/ 里的 ASCII 名 / 根目录中文原名 / 鸭子子目录
+ALIASES = {
+    "duck_red_front.png": ["product_001_正面.png"],
+    "duck_white_top.png": ["product_001_顶部俯拍.png"],
+    "duck_back.png": ["product_002_view.png"],
+    "duck_yellow_front.png": ["product_002_正面.png"],
+}
+
+
+def resolve_asset(filename: str) -> Path | None:
+    """在 assets/、根目录、鸭子/ 子目录里按新名或中文原名找素材。"""
+    names = [filename] + ALIASES.get(filename, [])
+    bases = [
+        ASSETS,
+        BASE_DIR,
+        BASE_DIR / "鸭子" / "鸭子",
+        BASE_DIR / "鸭子",
+    ]
+    for name in names:
+        for base in bases:
+            path = base / name
+            if path.is_file():
+                return path
+    return None
+
 # 四张写死的成品图：按需求关键词匹配
 OUTPUTS = [
     {
@@ -217,24 +242,26 @@ elif s["stage"] == "running":
 elif s["stage"] == "done":
     st.subheader("④ 生成完成 🎉")
     item = s["output"]
-    img_path = ASSETS / item["file"]
-    glb_path = ASSETS / GLB_FILE
+    img_path = resolve_asset(item["file"])
+    glb_path = resolve_asset(GLB_FILE)
 
-    if img_path.exists():
+    if img_path is not None:
         st.image(str(img_path), caption=item["desc"], use_container_width=True)
-        img_bytes = download_bytes(img_path)
         st.download_button(
             "⬇️ 下载电商海报（PNG）",
-            data=img_bytes,
+            data=download_bytes(img_path),
             file_name=f"duck_{item['key']}.png",
             mime="image/png",
             type="primary",
             use_container_width=True,
         )
     else:
-        st.warning(f"演示图缺失：assets/{item['file']}，请把图片放到该目录。")
+        st.warning(
+            f"演示图缺失：{item['file']}。请确认仓库根目录有 "
+            f"{ALIASES.get(item['file'], [item['file']])[0]} 或 assets/ 里有该图。"
+        )
 
-    if glb_path.exists():
+    if glb_path is not None:
         st.download_button(
             "⬇️ 下载 3D 模型（GLB）",
             data=download_bytes(glb_path),
@@ -251,7 +278,7 @@ elif s["stage"] == "done":
                 "task_id": s["task_id"],
                 "matched_output": item["label"],
                 "render_status": "success (demo)",
-                "model_url": "assets/" + GLB_FILE,
+                "model_url": str(glb_path) if glb_path is not None else GLB_FILE,
             }
         )
 
