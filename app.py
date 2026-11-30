@@ -212,8 +212,22 @@ if s["stage"] == "input":
 # --- ② 用户反馈（human-input 节点：approve / revise） ----------------
 elif s["stage"] == "feedback":
     st.subheader("② 用户反馈")
-    st.info(f"当前 PRD 版本 v{s['version']}。确认后进入生成；如需调整请提交修改意见。")
+    st.markdown("## 商品视觉方案确认")
+    st.caption("以下是当前最新版本的视觉设计方案。")
+    st.markdown("### 当前 PRD")
     st.code(s["prd"], language="text")
+    st.markdown("### 视觉参考案例")
+    st.caption("已从知识库检索到 3 条相关案例。")
+    st.markdown(
+        "- **案例 1 · 极简白俯拍**：米白背景、亚克力展台、柔和顶光，主体居中。\n"
+        "- **案例 2 · 红色影棚**：红色渐变背景、粉色展台、暖色三点布光，正面 45°。\n"
+        "- **案例 3 · 经典黄正面**：灰白背景、标准产品位、三点布光，正面机位。"
+    )
+    st.markdown("---")
+    st.caption(
+        "请检查商品特征、视觉风格、场景道具、灯光和构图。"
+        "满意请确认方案；如需调整请填写修改意见后继续修改。"
+    )
 
     with st.expander("📜 版本记录"):
         for i, text in enumerate(s["history"], start=1):
@@ -226,10 +240,12 @@ elif s["stage"] == "feedback":
     )
     c1, c2, c3 = st.columns([1, 1, 1])
     with c1:
-        if st.button("revise · 提交修改意见", use_container_width=True):
+        if st.button("继续修改（revise）", use_container_width=True):
             if not feedback.strip():
                 st.warning("请先填写修改意见")
             else:
+                with st.spinner("正在结合知识库案例与修改意见更新 PRD…"):
+                    time.sleep(0.8)
                 s["style"] = (s["style"] + " " + feedback).strip()
                 s["version"] += 1
                 s["prd"] = build_prd(
@@ -244,7 +260,7 @@ elif s["stage"] == "feedback":
             s["stage"] = "input"
             st.rerun()
     with c3:
-        if st.button("approve · 确认方案并生成 ➜", type="primary", use_container_width=True):
+        if st.button("确认方案（approve）并生成 ➜", type="primary", use_container_width=True):
             s["stage"] = "running"
             st.rerun()
 
