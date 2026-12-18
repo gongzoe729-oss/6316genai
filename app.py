@@ -1,337 +1,347 @@
-# -*- coding: utf-8 -*-
-"""
-AI E-commerce Creative Studio
-
-交互与工作流节点一一对应：
-  ① 用户输入  -> start 节点（product_id / user_need / reference_picture / my_picture）
-  ② 用户反馈  -> human-input 节点（approve 确认 / revise 提交修改意见）
-  ③ 系统处理  -> 图生 3D + Blender 渲染 + 结果整理
-  ④ 交付结果  -> 成图与模型下载
-"""
-from pathlib import Path
-import time
+import io
+import re
 import uuid
+import zipfile
 
 import streamlit as st
 
-BASE_DIR = Path(__file__).resolve().parent
-ASSETS = BASE_DIR / "assets"
+import dify_client as dc
 
-# 成片方案库
-ALIASES = {
-    "duck_red_front.png": ["product_001_正面.png"],
-    "duck_white_top.png": ["product_001_顶部俯拍.png"],
-    "duck_back.png": ["product_002_view.png"],
-    "duck_yellow_front.png": ["product_002_正面.png"],
-}
+st.set_page_config(page_title="AI E-commerce Creative Studio",
+                   page_icon="🎨", layout="wide")
 
-
-def resolve_asset(filename: str) -> Path | None:
-    """在 assets/、根目录、鸭子/ 子目录里查找素材。"""
-    names = [filename] + ALIASES.get(filename, [])
-    bases = [ASSETS, BASE_DIR, BASE_DIR / "鸭子" / "鸭子", BASE_DIR / "鸭子"]
-    for name in names:
-        for base in bases:
-            path = base / name
-            if path.is_file():
-                return path
-    return None
+ss = st.session_state
+ss.setdefault("phase", "input")   # input -> form（可能多轮） -> result
+ss.setdefault("user", "streamlit-" + uuid.uuid4().hex[:8])
+ss.setdefault("workflow_run_id", None)
+ss.setdefault("task_id", None)
+ss.setdefault("form_token", None)
+ss.setdefault("form_def", None)
+ss.setdefault("image_urls", [])
+ss.setdefault("error", None)
+ss.setdefault("params", None)
+ss.setdefault("params_error", None)
 
 
-OUTPUTS = [
-    {
-        "key": "red",
-        "file": "duck_red_front.png",
-        "label": "红色影棚 · 正面 45°",
-        "keywords": ["红", "红色", "暖", "warm", "red", "粉"],
-        "desc": "红色背景 + 粉色展台，暖光正面 45°",
-    },
-    {
-        "key": "top",
-        "file": "duck_white_top.png",
-        "label": "极简白 · 顶部俯拍",
-        "keywords": ["俯拍", "顶部", "顶视", "鸟瞰", "top"],
-        "desc": "米白极简背景，顶部俯拍",
-    },
-    {
-        "key": "back",
-        "file": "duck_back.png",
-        "label": "灰白影棚 · 背面",
-        "keywords": ["背面", "后方", "后视", "背后", "back"],
-        "desc": "灰白影棚，背面视角",
-    },
-    {
-        "key": "yellow",
-        "file": "duck_yellow_front.png",
-        "label": "经典黄 · 正面",
-        "keywords": ["黄", "经典", "白底", "正面", "front"],
-        "desc": "灰白背景，经典黄正面视角",
-    },
-]
-GLB_FILE = "model_test.glb"
+def reset():
+    ss.workflow_run_id = None
+    ss.task_id = None
+    ss.form_token = None
+    ss.form_def = None
+    ss.image_urls = []
+    ss.error = None
+    ss.phase = "input"
 
 
-def pick_output(need: str, style: str, shot: str) -> dict:
-    """依据需求文本与补充字段选择成片方案。"""
-    text = " ".join([need or "", style or "", shot or ""]).lower()
-    for key in ("top", "back", "red", "yellow"):
-        item = next(o for o in OUTPUTS if o["key"] == key)
-        if any(k in text for k in item["keywords"]):
-            return item
-    return OUTPUTS[3]
-
-
-def build_prd(product_id: str, need: str, style: str, shot: str, lighting: str,
-              revision: int = 0) -> str:
-    lines = [
-        f"【PRD v{1 + revision}】{product_id or 'product_001'} 电商海报",
-        f"- 产品编号: {product_id or 'product_001'}",
-        f"- 需求描述: {need or '（未填写）'}",
-        f"- 场景风格: {style or '极简白'}",
-        f"- 机位: {shot or '正面 45°'}（当前交付限制：单次仅一个视角）",
-        f"- 灯光: {lighting or '三点布光 + 环境光'}",
-        "- 输出: 1 张 1024×1024 电商海报",
-    ]
-    return "\n".join(lines)
-
-
-def fresh_state() -> dict:
-    return {
-        "stage": "input",  # input / feedback / running / done
-        "product_id": "product_001",
-        "need": "",
-        "style": "",
-        "shot": "",
-        "lighting": "",
-        "product_image": None,   # bytes，用户上传的产品素材图
-        "reference_image": None, # bytes，参考风格图
-        "prd": "",
-        "version": 0,
-        "history": [],
-        "output": None,
-        "task_id": "",
-    }
-
-
-def download_bytes(path: Path) -> bytes:
+def load_params(force=False):
+    """从 Dify /v1/parameters 拉取起始表单定义，缓存到 session。"""
+    if ss.params is not None and not force:
+        return
     try:
-        return path.read_bytes()
-    except FileNotFoundError:
-        return b""
+        ss.params = dc.get_parameters()
+        ss.params_error = None
+    except Exception as e:
+        ss.params = {}
+        ss.params_error = str(e)
 
 
-def read_upload(upload) -> bytes | None:
-    if upload is None:
+def handle_run_result(result):
+    """根据 start/resume 的返回推进阶段：paused -> 取表单；succeeded -> 出图。"""
+    ss.workflow_run_id = result.get("workflow_run_id") or ss.workflow_run_id
+    ss.task_id = result.get("task_id") or ss.task_id
+    status = result.get("status")
+    if status == "paused" and result.get("form_token"):
+        ss.form_token = result["form_token"]
+        ss.form_def = dc.get_form(ss.form_token)
+        ss.phase = "form"
+    elif status == "succeeded":
+        ss.image_urls = extract_images(result.get("outputs") or {})
+        ss.phase = "result"
+    else:
+        ss.error = "工作流异常结束，状态: %s" % status
+
+
+def extract_images(outputs):
+    """从 outputs 里递归找出所有图片引用（URL / base64），不依赖写死的 key 名。"""
+    found = []
+
+    def walk(x):
+        if isinstance(x, str):
+            s = x.strip()
+            if (s.startswith(("http://", "https://", "data:image/", "mock://"))
+                    and s not in found):
+                found.append(s)
+        elif isinstance(x, (list, tuple)):
+            for item in x:
+                walk(item)
+        elif isinstance(x, dict):
+            for v in x.values():
+                walk(v)
+
+    walk(outputs)
+    return found
+
+
+def form_title(form_def):
+    for line in (form_def.get("form_content") or "").splitlines():
+        s = line.strip()
+        if s.startswith("#"):
+            return s.lstrip("#").strip() or "人工确认"
+    return "人工确认"
+
+
+def _field_default(field, resolved):
+    d = field.get("default")
+    name = field.get("output_variable_name") or field.get("variable", "")
+    if isinstance(d, dict):
+        if d.get("type") == "constant":
+            return d.get("value")
+        if d.get("type") == "variable":
+            return resolved.get(name)
         return None
-    try:
-        return upload.getvalue()
-    except Exception:
-        return None
+    return d
 
 
-# ---------------------------------------------------------------- 页面
-st.set_page_config(page_title="AI E-commerce Creative Studio", page_icon="🎨", layout="wide")
-st.title("AI E-commerce Creative Studio 🎨")
-st.caption("用户输入 ➜ PRD 反馈确认 ➜ 图生 3D + 渲染 ➜ 电商海报交付")
+def render_field(field, resolved, key_prefix):
+    """人工介入表单控件：按 Dify 表单定义渲染，不写死字段名。"""
+    name = field.get("output_variable_name", "")
+    ftype = field.get("type", "text")
+    dv = _field_default(field, resolved)
+    key = key_prefix + name
+    if ftype == "paragraph":
+        return name, st.text_area(name, value=dv or "", key=key)
+    if ftype == "select":
+        opts = ((field.get("option_source") or {}).get("value")) or []
+        idx = opts.index(dv) if dv in opts else 0
+        return name, st.selectbox(name, opts, index=idx, key=key)
+    if ftype in ("file", "file-list"):
+        return name, st.file_uploader(
+            name, key=key, accept_multiple_files=(ftype == "file-list"))
+    if ftype == "number":
+        return name, st.number_input(name, value=dv or 0, key=key)
+    return name, st.text_input(name, value=dv or "", key=key)
 
-if "state" not in st.session_state:
-    st.session_state.state = fresh_state()
-s = st.session_state.state
 
-# --- ① 用户输入（start 节点） ----------------------------------------
-if s["stage"] == "input":
-    st.subheader("① 用户输入")
-    st.caption("请填写产品素材与需求描述，提交后进入 PRD 反馈环节。")
+# ---------------------------------------------------------------------------
+# 起始表单：字段全部来自 /v1/parameters，代码里不写死任何业务字段
+# ---------------------------------------------------------------------------
 
-    product_id = st.text_input(
-        "产品编号 product_id（选填）",
-        value=s["product_id"],
-        placeholder="product_001",
-    )
-    need = st.text_area(
-        "需求描述 user_need（必填）",
-        value=s["need"],
-        height=100,
-        placeholder="例：帮我生成一张小黄鸭的红色背景电商海报，暖光，正面 45°",
-    )
+IMAGE_EXTS = ["png", "jpg", "jpeg", "webp", "gif", "bmp"]
 
-    c1, c2 = st.columns(2)
-    with c1:
-        reference = st.file_uploader(
-            "参考风格图 reference_picture（选填）",
-            type=["png", "jpg", "jpeg"],
-            key="reference_uploader",
-        )
-        style = st.text_input(
-            "场景风格补充",
-            value=s["style"],
-            placeholder="例：红色影棚 / 极简白 / 绿植阳光",
-        )
-    with c2:
-        my_picture = st.file_uploader(
-            "产品素材图 my_picture（必填）",
-            type=["png", "jpg", "jpeg"],
-            key="product_uploader",
-        )
-        use_sample = st.checkbox("使用产品库中的示例素材")
-        shot = st.text_input(
-            "机位补充",
-            value=s["shot"],
-            placeholder="例：正面 / 顶部俯拍 / 背面",
-        )
 
-    lighting = st.text_input(
-        "灯光补充（选填）",
-        value=s["lighting"],
-        placeholder="例：三点布光 / 暖色阳光",
-    )
+def parse_start_fields(params):
+    """把 Dify 的 user_input_form 解析成统一结构。
+    每项形如 {"text-input": {...}} / {"file": {...}} / {"select": {...}}。"""
+    fields = []
+    for item in params.get("user_input_form") or []:
+        if not isinstance(item, dict):
+            continue
+        for ftype, spec in item.items():
+            if not isinstance(spec, dict):
+                continue
+            fields.append({
+                "type": ftype,
+                "name": spec.get("variable", ""),
+                "label": spec.get("label") or spec.get("variable", ""),
+                "required": bool(spec.get("required", False)),
+                "default": spec.get("default"),
+                "placeholder": spec.get("placeholder", ""),
+                "options": spec.get("options") or [],
+                "allowed_file_types": spec.get("allowed_file_types") or [],
+            })
+    return fields
 
-    if st.button("提交需求，生成 PRD 草稿 ➜", type="primary", use_container_width=True):
-        if not need.strip():
-            st.warning("需求描述不能为空")
-        elif my_picture is None and not use_sample:
-            st.warning("请上传产品素材图，或勾选使用产品库中的示例素材")
+
+def render_start_field(f, key):
+    """按字段类型渲染一个起始输入控件，返回 (变量名, 值)。"""
+    typ = f["type"]
+    label = f["label"] + (" *" if f["required"] else "")
+    dv = f["default"] if isinstance(f["default"], (str, int, float)) else None
+    if typ in ("file", "file-list"):
+        exts = (IMAGE_EXTS if ("image" in f["allowed_file_types"]
+                               or not f["allowed_file_types"]) else None)
+        val = st.sidebar.file_uploader(
+            label, type=exts,
+            accept_multiple_files=(typ == "file-list"), key=key)
+    elif typ == "select":
+        opts = [str(o) for o in f["options"]]
+        if not opts:
+            st.sidebar.caption("「%s」无选项" % f["label"])
+            val = None
         else:
-            s.update(
-                product_id=product_id.strip() or "product_001",
-                need=need.strip(),
-                style=style.strip(),
-                shot=shot.strip(),
-                lighting=lighting.strip(),
-                product_image=None if use_sample else read_upload(my_picture),
-                reference_image=read_upload(reference),
-            )
-            s["prd"] = build_prd(
-                s["product_id"], s["need"], s["style"], s["shot"], s["lighting"]
-            )
-            s["version"] = 1
-            s["history"] = [s["prd"]]
-            s["stage"] = "feedback"
-            st.rerun()
+            idx = opts.index(str(dv)) if dv is not None and str(dv) in opts else 0
+            val = st.sidebar.selectbox(label, opts, index=idx, key=key)
+    elif typ == "paragraph":
+        val = st.sidebar.text_area(label, value=dv or "",
+                                   placeholder=f["placeholder"], key=key)
+    elif typ == "number":
+        val = st.sidebar.number_input(label, value=dv or 0, key=key)
+    else:  # text-input / text / 其他按文本处理
+        val = st.sidebar.text_input(label, value=dv or "",
+                                    placeholder=f["placeholder"], key=key)
+    return f["name"], val
 
-# --- ② 用户反馈（human-input 节点：approve / revise） ----------------
-elif s["stage"] == "feedback":
-    st.subheader("② 用户反馈")
-    st.markdown("## 商品视觉方案确认")
-    st.caption("以下是当前最新版本的视觉设计方案。")
-    st.markdown("### 当前 PRD")
-    st.code(s["prd"], language="text")
-    st.markdown("### 视觉参考案例")
-    st.caption("已从知识库检索到 3 条相关案例。")
-    st.markdown(
-        "- **案例 1 · 极简白俯拍**：米白背景、亚克力展台、柔和顶光，主体居中。\n"
-        "- **案例 2 · 红色影棚**：红色渐变背景、粉色展台、暖色三点布光，正面 45°。\n"
-        "- **案例 3 · 经典黄正面**：灰白背景、标准产品位、三点布光，正面机位。"
-    )
-    st.markdown("---")
-    st.caption(
-        "请检查商品特征、视觉风格、场景道具、灯光和构图。"
-        "满意请确认方案；如需调整请填写修改意见后继续修改。"
-    )
 
-    with st.expander("📜 版本记录"):
-        for i, text in enumerate(s["history"], start=1):
-            st.markdown(f"**v{i}**")
-            st.text(text)
+def build_start_inputs(fields, values):
+    """把控件值转成 Dify inputs；文件先上传换成 upload_file_id。"""
+    inputs = {}
+    for f in fields:
+        name = f["name"]
+        val = values.get(name)
+        if f["type"] in ("file", "file-list") and val:
+            files = val if isinstance(val, list) else [val]
+            mapped = [{
+                "transfer_method": "local_file",
+                "upload_file_id": dc.upload_file(x.getvalue(), x.name, ss.user),
+                "type": "image",
+            } for x in files]
+            inputs[name] = mapped[0] if f["type"] == "file" else mapped
+        else:
+            inputs[name] = val
+    return inputs
 
-    feedback = st.text_input(
-        "修改意见（提交 revise 时必填）",
-        placeholder="例：换成红色背景，机位改成顶部俯拍",
-    )
-    c1, c2, c3 = st.columns([1, 1, 1])
-    with c1:
-        if st.button("继续修改（revise）", use_container_width=True):
-            if not feedback.strip():
-                st.warning("请先填写修改意见")
-            else:
-                with st.spinner("正在结合知识库案例与修改意见更新 PRD…"):
-                    time.sleep(0.8)
-                s["style"] = (s["style"] + " " + feedback).strip()
-                s["version"] += 1
-                s["prd"] = build_prd(
-                    s["product_id"], s["need"], s["style"], s["shot"], s["lighting"],
-                    s["version"] - 1,
-                )
-                s["prd"] += f"\n- 本轮反馈: {feedback.strip()}"
-                s["history"].append(s["prd"])
-                st.rerun()
-    with c2:
-        if st.button("⬅️ 返回用户输入", use_container_width=True):
-            s["stage"] = "input"
-            st.rerun()
-    with c3:
-        if st.button("确认方案（approve）并生成 ➜", type="primary", use_container_width=True):
-            s["stage"] = "running"
-            st.rerun()
 
-# --- ③ 系统处理 ------------------------------------------------------
-elif s["stage"] == "running":
-    st.subheader("③ 系统处理中…")
-    bar = st.progress(0)
-    steps = [
-        "解析 PRD 与交付限制",
-        "提交图生 3D 任务",
-        "轮询建模任务状态",
-        "Blender 取景、打光与渲染",
-        "整理输出与下载链接",
-    ]
-    status = st.empty()
-    for i, label in enumerate(steps, start=1):
-        status.write(f"▸ {label}")
-        bar.progress(int(i / len(steps) * 100))
-        time.sleep(0.35)
-    s["output"] = pick_output(s["need"], s["style"], s["shot"])
-    s["task_id"] = "tripo-" + uuid.uuid4().hex[:12]
-    s["stage"] = "done"
+# ---------------------------------------------------------------------------
+# 侧边栏
+# ---------------------------------------------------------------------------
+
+load_params()
+fields = parse_start_fields(ss.params or {})
+
+st.sidebar.header("输入参数")
+if ss.params_error:
+    st.sidebar.error("无法从 Dify 拉取表单配置：%s" % ss.params_error)
+    st.sidebar.caption("请检查 DIFY_BASE_URL / DIFY_API_KEY，以及应用是否已发布。")
+    if st.sidebar.button("🔄 重试拉取配置"):
+        load_params(force=True)
+        st.rerun()
+
+values = {}
+for i, f in enumerate(fields):
+    name, val = render_start_field(f, "start_%s_%s" % (i, f["name"]))
+    values[name] = val
+
+if st.sidebar.button("🚀 开始渲染 (Render)",
+                     disabled=(ss.phase != "input" or bool(ss.params_error))):
+    missing = [f["label"] for f in fields
+               if f["required"] and not values.get(f["name"])]
+    if missing:
+        st.sidebar.error("请填写必填项：" + "、".join(missing))
+    else:
+        with st.spinner("正在启动工作流..."):
+            try:
+                inputs = build_start_inputs(fields, values)
+                handle_run_result(dc.start_workflow(inputs, ss.user))
+            except Exception as e:
+                ss.error = str(e)
+        st.rerun()
+
+if st.sidebar.button("🔄 重置"):
+    reset()
     st.rerun()
 
-# --- ④ 交付结果 ------------------------------------------------------
-elif s["stage"] == "done":
-    st.subheader("④ 生成完成")
-    item = s["output"]
-    img_path = resolve_asset(item["file"])
-    glb_path = resolve_asset(GLB_FILE)
+st.sidebar.info("MOCK 演示模式：字段与数据来自本地假配置"
+                if dc.MOCK else "真实模式：字段配置来自 Dify /v1/parameters")
 
-    if img_path is not None:
-        st.image(str(img_path), caption=item["desc"], use_container_width=True)
-        st.download_button(
-            "⬇️ 下载电商海报（PNG）",
-            data=download_bytes(img_path),
-            file_name=f"{s['product_id']}_{item['key']}.png",
-            mime="image/png",
-            type="primary",
-            use_container_width=True,
-        )
-    else:
-        st.warning("成图文件暂不可用，请联系管理员。")
+# ---------------------------------------------------------------------------
+# 主区域
+# ---------------------------------------------------------------------------
 
-    if glb_path is not None:
-        st.download_button(
-            "⬇️ 下载 3D 模型（GLB）",
-            data=download_bytes(glb_path),
-            file_name=f"{s['product_id']}.glb",
-            mime="model/gltf-binary",
-            use_container_width=True,
-        )
+st.title("AI E-commerce Creative Studio 🎨")
 
-    with st.expander("📄 确认版 PRD"):
-        st.text(s["prd"])
-    with st.expander("ℹ️ 任务详情"):
-        st.json(
-            {
-                "task_id": s["task_id"],
-                "product_id": s["product_id"],
-                "output_plan": item["label"],
-                "render_status": "succeeded",
-            }
-        )
+if ss.error:
+    st.error(ss.error)
+    if st.button("清除错误"):
+        ss.error = None
+        st.rerun()
 
-    c1, c2 = st.columns(2)
-    with c1:
-        if st.button("⬅️ 返回用户反馈，重新生成", use_container_width=True):
-            s["stage"] = "feedback"
+if ss.phase == "input":
+    st.write("欢迎！这是我们的生成式 AI 电商海报生成系统。")
+    st.info("在左侧填写参数，点击「开始渲染」。表单字段由 Dify 工作流动态提供，"
+            "流程：方案确认 → 出片选择 → 渲染出图。")
+    if dc.MOCK:
+        st.caption("当前为 MOCK 模式：字段来自本地假配置，未连接真实工作流。")
+
+elif ss.phase == "form":
+    form_def = ss.form_def or {}
+    st.header("📋 " + form_title(form_def))
+    body = re.sub(r"\{\{#\$output\.[^#]+#\}\}", "",
+                  form_def.get("form_content") or "")
+    st.markdown(body)
+
+    resolved = form_def.get("resolved_default_values") or {}
+    form_values = {}
+    for f in form_def.get("inputs", []):
+        name, val = render_field(f, resolved,
+                                 "form_%s_" % (ss.form_token or "x"))
+        form_values[name] = val
+
+    actions = form_def.get("user_actions") or []
+    cols = st.columns(len(actions) or 1)
+    for col, act in zip(cols, actions):
+        label = act.get("title") or act.get("id", "提交")
+        btype = "primary" if act.get("button_style") == "primary" else "secondary"
+        if col.button(label, key="act_" + str(act.get("id", "")), type=btype):
+            with st.spinner("已提交，等待工作流继续执行..."):
+                try:
+                    submit_inputs = {}
+                    for f in form_def.get("inputs", []):
+                        name = f.get("output_variable_name", "")
+                        val = form_values.get(name)
+                        if f.get("type") in ("file", "file-list") and val:
+                            files = val if isinstance(val, list) else [val]
+                            mapped = [{
+                                "transfer_method": "local_file",
+                                "upload_file_id": dc.upload_file(
+                                    x.getvalue(), x.name, ss.user),
+                            } for x in files]
+                            submit_inputs[name] = (mapped[0] if f.get("type") == "file"
+                                                   else mapped)
+                        else:
+                            submit_inputs[name] = val
+                    dc.submit_form(ss.form_token, submit_inputs,
+                                   act.get("id"), ss.user)
+                    result = dc.resume_events(ss.workflow_run_id, ss.user,
+                                              last_action=act.get("id"))
+                    handle_run_result(result)
+                except Exception as e:
+                    ss.error = str(e)
             st.rerun()
-    with c2:
-        if st.button("🏠 返回首页", use_container_width=True):
-            st.session_state.state = fresh_state()
-            st.rerun()
+
+elif ss.phase == "result":
+    st.header("🎉 渲染结果")
+    st.success("渲染任务成功！以下为生成的电商海报：")
+    imgs = []
+    for i, url in enumerate(ss.image_urls):
+        try:
+            data = dc.fetch_image_bytes(url, label=url)
+        except Exception as e:
+            st.error("图片加载失败: %s (%s)" % (url, e))
+            continue
+        imgs.append((url, data))
+        st.image(data, caption="渲染结果 %d" % (i + 1),
+                 use_container_width=True)
+    if imgs:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for i, (url, data) in enumerate(imgs):
+                name = url.rsplit("/", 1)[-1] or ("render_%d.png" % i)
+                if not name.endswith(".png"):
+                    name += ".png"
+                zf.writestr(name, data)
+        st.download_button("📦 打包下载全部图片 (ZIP)", buf.getvalue(),
+                           file_name="renders.zip", mime="application/zip")
+    if st.button("🔄 开始新一轮"):
+        reset()
+        st.rerun()
+
+with st.expander("运行信息（调试）"):
+    st.json({
+        "MOCK": dc.MOCK,
+        "phase": ss.phase,
+        "user": ss.user,
+        "workflow_run_id": ss.workflow_run_id,
+        "task_id": ss.task_id,
+        "form_token": ss.form_token,
+        "start_fields": [f["name"] for f in fields],
+    })
