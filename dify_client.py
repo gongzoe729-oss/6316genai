@@ -19,6 +19,7 @@
 import hashlib
 import io
 import json
+import mimetypes
 import os
 
 import requests
@@ -208,18 +209,25 @@ def submit_form(form_token, inputs, action, user):
         return True
 
 
-def upload_file(file_bytes, filename, user):
-    """上传本地文件，返回文件 id（提交时作为 upload_file_id 引用）。"""
+def upload_file(file_bytes, filename, user, mime_type=None):
+    """上传本地文件，返回文件 id（提交时作为 upload_file_id 引用）。
+
+    注意：Dify /v1/files/upload 要求 multipart 的 file 部分带 MIME type，
+    否则返回 415 unsupported_file_type。这里显式推断并传入。
+    """
     if MOCK:
         return "mock-file-" + hashlib.md5(file_bytes).hexdigest()[:8]
+    mime = mime_type or mimetypes.guess_type(filename or "")[0] or "application/octet-stream"
     with requests.post(
         DIFY_BASE_URL + "/files/upload",
         headers={"Authorization": "Bearer " + API_KEY},
-        files={"file": (filename, file_bytes)},
+        files={"file": (filename or "upload", file_bytes, mime)},
         data={"user": user},
         timeout=60,
     ) as resp:
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                "图片上传失败: HTTP %s %s" % (resp.status_code, resp.text[:300]))
         return resp.json()["id"]
 
 

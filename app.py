@@ -119,12 +119,22 @@ def start_flow(s):
         "user_need": _compose_need(s),
     }
     if s["product_image"]:
-        fid = dc.upload_file(s["product_image"], "product.png", _user())
+        fid = dc.upload_file(
+            s["product_image"],
+            s.get("product_image_name") or "product.png",
+            _user(),
+            s.get("product_image_type"),
+        )
         inputs["my_picture"] = {
             "transfer_method": "local_file", "upload_file_id": fid, "type": "image",
         }
     if s["reference_image"]:
-        fid = dc.upload_file(s["reference_image"], "reference.png", _user())
+        fid = dc.upload_file(
+            s["reference_image"],
+            s.get("reference_image_name") or "reference.png",
+            _user(),
+            s.get("reference_image_type"),
+        )
         inputs["reference_picture"] = {
             "transfer_method": "local_file", "upload_file_id": fid, "type": "image",
         }
@@ -225,7 +235,11 @@ if s["stage"] == "input":
                 need=need.strip(), style=style.strip(),
                 shot=shot.strip(), lighting=lighting.strip(),
                 product_image=my_picture.getvalue(),
+                product_image_name=my_picture.name,
+                product_image_type=my_picture.type,
                 reference_image=(reference.getvalue() if reference else None),
+                reference_image_name=(reference.name if reference else None),
+                reference_image_type=(reference.type if reference else None),
             )
             with st.spinner("正在提交需求到 Dify，生成 PRD 草稿…"):
                 try:
