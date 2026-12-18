@@ -109,7 +109,31 @@ def apply_result(s, result):
         s["image_urls"] = _extract_images(result.get("outputs") or {})
         s["stage"] = "done"
     else:
-        s["error"] = "工作流返回异常状态：%s" % status
+        s["error"] = _failure_message(status, result.get("outputs") or {})
+
+
+def _failure_message(status, outputs):
+    """从工作流输出里提取人话失败原因（如 archive_failed_error_message）。"""
+    lines = []
+    hint = {"partial-succeeded": "工作流部分节点执行失败",
+            "failed": "工作流执行失败", "stopped": "运行被停止",
+            "exception": "工作流异常"}.get(status, "工作流返回异常状态：%s" % status)
+    lines.append(hint)
+    msgs = []
+    for k, v in outputs.items():
+        lk = (k or "").lower()
+        if ("error" in lk or "message" in lk or "fail" in lk) and v:
+            msg = str(v).strip()
+            if not msg or "{detail}" in msg or msg.lower() in (
+                    "failed", "error", "success", "true", "false", "none"):
+                continue
+            if msg not in msgs:
+                msgs.append(msg)
+    msgs.sort(key=len, reverse=True)
+    for m in msgs[:3]:
+        lines.append("原因：%s" % m)
+    lines.append("请检查后端渲染服务是否在线，或稍后重试。")
+    return "\n\n".join(lines)
 
 
 def start_flow(s):
